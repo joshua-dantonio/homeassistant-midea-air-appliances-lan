@@ -169,7 +169,10 @@ class AirConditionerEntity(ApplianceEntity, ClimateEntity):
 
     def _fan_mode(self) -> str:
         fan_speed = self.airconditioner().fan_speed
-        for mode, mode_speed in _FAN_SPEEDS.items():
+        # _FAN_SPEEDS is declared high-to-low, so iterate by ascending speed to
+        # map the raw value to the closest named mode. Using the dict's own order
+        # would match AUTO (102) first and report every speed as "auto".
+        for mode, mode_speed in sorted(_FAN_SPEEDS.items(), key=lambda item: item[1]):
             if fan_speed <= mode_speed:
                 return mode
         return FAN_AUTO
