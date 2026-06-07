@@ -6,12 +6,13 @@ import asyncio
 from datetime import datetime, timedelta
 import logging
 from time import monotonic
-from typing import Any, cast, final
+from typing import Any, Final, cast, final
 
 from homeassistant.const import CONF_DISCOVERY, CONF_TOKEN, CONF_TTL
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
@@ -43,6 +44,12 @@ from custom_components.midea_dehumidifier_lan.util import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Robust command delivery: keep re-sending a desired change until the
+# appliance's own reported state confirms it, instead of firing once and
+# hoping. Needed for units on flaky Wi-Fi that silently drop commands.
+APPLY_MAX_ATTEMPTS: Final = 15  # give up after this many unconfirmed cycles
+APPLY_RETRY_DELAY: Final = 8  # seconds between fast confirm-retries
+
 
 # pylint: disable=too-many-instance-attributes
 class ApplianceUpdateCoordinator(DataUpdateCoordinator, ApplianceCoordinator):
@@ -72,7 +79,13 @@ class ApplianceUpdateCoordinator(DataUpdateCoordinator, ApplianceCoordinator):
         )
         self.hub = hub
         self.appliance = appliance
-        self.updating = {}
+        # Desired attribute values awaiting confirmation from the appliance.
+        # They persist across refresh cycles until the device reports them
+        # back (or the attempt budget is exhausted), so a dropped command is
+        # retried rather than silently lost.
+        self.desired: dict[str, Any] = {}
+        self.apply_attempts = 0
+        self._retry_unsub: CALLBACK_TYPE | None = None
         self.wait_for_update = False
         self.device = device
         self.discovery_mode = device.get(CONF_DISCOVERY, DISCOVERY_IGNORE)
@@ -103,13 +116,16 @@ class ApplianceUpdateCoordinator(DataUpdateCoordinator, ApplianceCoordinator):
             return self.appliance
 
         try:
-            if self.updating:
+            if self.desired:
                 await self._async_do_update()
 
             await self.hass.async_add_executor_job(
                 self.appliance.refresh, self._cloud()
             )
             self.has_failure = False
+            # Drop desired attrs the appliance now reports as applied; keep
+            # the rest pending so they get retried.
+            self._reconcile_desired()
         except MideaError as ex:
             if not self.has_failure:
                 self.has_failure = True
@@ -121,15 +137,97 @@ class ApplianceUpdateCoordinator(DataUpdateCoordinator, ApplianceCoordinator):
             )
         finally:
             self.wait_for_update = False
+            # While a command is still unconfirmed, retry soon instead of
+            # waiting for the next scheduled poll.
+            self._schedule_retry_if_pending()
         return self.appliance
 
     async def _async_do_update(self):
         self.wait_for_update = True
-        _LOGGER.debug("Updating attributes for %s: %s", self.appliance, self.updating)
-        for attr in self.updating:
-            setattr(self.appliance.state, attr, self.updating[attr])
-        self.updating.clear()
+        _LOGGER.debug(
+            "Sending desired attributes to %s (attempt %d/%d): %s",
+            self.appliance,
+            self.apply_attempts + 1,
+            APPLY_MAX_ATTEMPTS,
+            self.desired,
+        )
+        # Apply the whole desired set onto the appliance state, then push it.
+        # Do NOT clear `desired` here: it is cleared only once the device's
+        # reported state confirms the change (see _reconcile_desired).
+        for attr, value in self.desired.items():
+            setattr(self.appliance.state, attr, value)
         await self.hass.async_add_executor_job(self.appliance.apply, self._cloud())
+
+    def _reconcile_desired(self) -> None:
+        """Clear desired attrs the appliance now confirms; keep the rest."""
+        if not self.desired:
+            return
+        confirmed: list[str] = []
+        for attr, value in self.desired.items():
+            if not hasattr(self.appliance.state, attr):
+                # Not a readable attribute: we can't verify it, but we got a
+                # successful apply+refresh, so consider it delivered.
+                confirmed.append(attr)
+                continue
+            if self._values_match(getattr(self.appliance.state, attr), value):
+                confirmed.append(attr)
+        for attr in confirmed:
+            self.desired.pop(attr, None)
+        if confirmed:
+            _LOGGER.debug(
+                "Confirmed %s on %s; still pending: %s",
+                confirmed,
+                self.name,
+                self.desired or "none",
+            )
+
+    @staticmethod
+    def _values_match(current: Any, desired: Any) -> bool:
+        if isinstance(current, bool) or isinstance(desired, bool):
+            return current == desired
+        if isinstance(current, (int, float)) and isinstance(desired, (int, float)):
+            return abs(float(current) - float(desired)) < 0.05
+        return current == desired
+
+    def _schedule_retry_if_pending(self) -> None:
+        """Schedule a fast retry while a command is unconfirmed (bounded)."""
+        if not self.desired:
+            self.apply_attempts = 0
+            self._cancel_retry()
+            return
+        self.apply_attempts += 1
+        if self.apply_attempts >= APPLY_MAX_ATTEMPTS:
+            _LOGGER.warning(
+                "Giving up delivering %s to %s after %d attempts; appliance "
+                "never confirmed it (likely offline / unreliable network).",
+                self.desired,
+                self.name,
+                self.apply_attempts,
+            )
+            self.desired.clear()
+            self.apply_attempts = 0
+            self._cancel_retry()
+            return
+        if self._retry_unsub is not None:
+            return  # a retry is already pending
+        self._retry_unsub = async_call_later(
+            self.hass, APPLY_RETRY_DELAY, self._async_retry
+        )
+
+    async def _async_retry(self, _now: datetime) -> None:
+        self._retry_unsub = None
+        if self.desired:
+            await self.async_request_refresh()
+
+    def _cancel_retry(self) -> None:
+        if self._retry_unsub is not None:
+            self._retry_unsub()
+            self._retry_unsub = None
+
+    async def async_shutdown(self) -> None:
+        """Cancel any pending retry when the coordinator is torn down."""
+        self._cancel_retry()
+        await super().async_shutdown()
 
     async def _async_try_to_detect(self):
         _LOGGER.debug("Trying to find appliance %s", self.appliance)
@@ -145,9 +243,13 @@ class ApplianceUpdateCoordinator(DataUpdateCoordinator, ApplianceCoordinator):
         self.available = True
 
     async def async_apply(self, args: dict) -> None:
-        """Applies changes to device"""
+        """Queue desired changes and (re)start confirmed delivery."""
         for key, value in args.items():
-            self.updating[key] = value
+            self.desired[key] = value
+        # New user intent: reset the attempt budget and any pending retry so
+        # the latest command gets a full set of delivery attempts.
+        self.apply_attempts = 0
+        self._cancel_retry()
         await self.async_request_refresh()
 
 
@@ -271,6 +373,7 @@ class ApplianceEntity(CoordinatorEntity):
     @property
     def device_info(self) -> DeviceInfo:
         identifier = str(self.appliance.serial_number or self.appliance.serial_number)
+        mac = self.appliance.mac
         return DeviceInfo(
             identifiers={(DOMAIN, str(identifier))},
             name=self.appliance.name,
