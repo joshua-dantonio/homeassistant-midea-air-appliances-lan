@@ -172,7 +172,10 @@ class _MideaFlow(FlowHandler):
         self._client: MideaClient | None = None
         self.cloud: MideaCloud | None = None  # type: ignore
         self.conf = {}
-        self.config_entry: ConfigEntry | None = None
+        # Modern HA: OptionsFlow.config_entry is a read-only property set by
+        # the flow manager; only initialize where the attribute is writable.
+        if not isinstance(self, OptionsFlow):
+            self.config_entry: ConfigEntry | None = None
         self.devices_conf: list[dict[str, Any]] = []
         self.discovered_appliances: list[LanDevice | None] = []
         self.error_cause: str = ""
@@ -677,7 +680,7 @@ class MideaOptionsFlow(OptionsFlow, _MideaFlow):
     def __init__(self, config_entry: ConfigEntry) -> None:
         """Initialize Midea options flow."""
         super().__init__()
-        self.config_entry = config_entry
+        # config_entry is provided as a read-only property by the flow manager.
         self.conf = {**config_entry.data}
         self.devices_conf = self.conf.get(CONF_DEVICES, [])
 
